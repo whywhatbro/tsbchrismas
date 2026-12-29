@@ -1,8 +1,8 @@
 -- Config
-local MAX_ITEMS = 450
-local BODY_FX_RADIUS = 28
+local MAX_ITEMS = 500
+local INTERACT_RADIUS = 35
 local FISHING_KEYWORDS = {
-	"fish", "reel", "cast", "bite", "pull", "catch", "rod", "bait", "hook", "bar", "minigame",
+	"fish", "reel", "cast", "bite", "pull", "catch", "rod", "bait", "hook", "minigame",
 	"câu", "cá", "giật", "kéo", "thả dây", "hụt"
 }
 
@@ -96,43 +96,6 @@ local function isGuiVisibleTree(guiObj)
 	return true
 end
 
-local function findAttachedScripts(obj)
-	local names = {}
-	local searchRoots = { obj }
-	if obj.Parent and (obj.Parent:IsA("GuiObject") or obj.Parent:IsA("LayerCollector") or obj.Parent:IsA("BasePart") or obj.Parent:IsA("Model")) then
-		table.insert(searchRoots, obj.Parent)
-	end
-
-	for _, root in ipairs(searchRoots) do
-		for _, d in ipairs(root:GetDescendants()) do
-			if d:IsA("LocalScript") or d:IsA("Script") or d:IsA("ModuleScript") then
-				local srcInfo = " [không đọc được source]"
-				if typeof(decompile) == "function" then
-					srcInfo = " [decompile]"
-				elseif typeof(getscriptbytecode) == "function" then
-					srcInfo = " [bytecode]"
-				end
-				table.insert(names, d.ClassName .. ":" .. d.Name .. srcInfo)
-			end
-		end
-	end
-
-	return #names > 0 and table.concat(names, " | ") or "Không có script con trực tiếp"
-end
-
-local function isNearFishingBar(guiObj)
-	local cam = workspace.CurrentCamera
-	local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
-	local pos = guiObj.AbsolutePosition
-	local sz = guiObj.AbsoluteSize
-	local cx = pos.X + sz.X * 0.5
-	local cy = pos.Y + sz.Y * 0.5
-
-	local tallBar = (sz.Y >= 110 and sz.X <= 160)
-	local nearCenter = (cx > vp.X * 0.22 and cx < vp.X * 0.78 and cy > vp.Y * 0.15 and cy < vp.Y * 0.92)
-	return tallBar and nearCenter
-end
-
 local function hasKeyword(str)
 	local low = string.lower(tostring(str or ""))
 	for _, kw in ipairs(FISHING_KEYWORDS) do
@@ -143,52 +106,109 @@ local function hasKeyword(str)
 	return false, nil
 end
 
+local function getWorldPos(inst)
+	if not inst then return nil end
+	if inst:IsA("BasePart") then return inst.Position end
+	if inst:IsA("Attachment") then return inst.WorldPosition end
+	if inst:IsA("Model") then
+		if inst.PrimaryPart then return inst.PrimaryPart.Position end
+		local ok, piv = pcall(function() return inst:GetPivot().Position end)
+		if ok then return piv end
+	end
+	return nil
+end
+
+-- Moi hết script, remote, bindable liên quan quanh object (2 cấp cha)
+local function findLinkedObjects(obj)
+	local seen = {}
+	local links = {}
+	local roots = { obj }
+	if obj.Parent and obj.Parent ~= workspace and obj.Parent ~= playerGui then
+		table.insert(roots, obj.Parent)
+		if obj.Parent.Parent and obj.Parent.Parent ~= workspace and obj.Parent.Parent ~= playerGui then
+			table.insert(roots, obj.Parent.Parent)
+		end
+	end
+
+	for _, root in ipairs(roots) do
+		for _, d in ipairs(root:GetDescendants()) do
+			if not seen[d] then
+				local isLink = d:IsA("LocalScript") or d:IsA("Script") or d:IsA("ModuleScript")
+					or d:IsA("RemoteEvent") or d:IsA("RemoteFunction")
+					or d:IsA("BindableEvent") or d:IsA("BindableFunction")
+				if isLink then
+					seen[d] = true
+					local tag = d.ClassName .. ":" .. d.Name
+					if d:IsA("LocalScript") or d:IsA("Script") or d:IsA("ModuleScript") then
+						if typeof(decompile) == "function" then
+							tag = tag .. "[decompile]"
+						elseif typeof(getscriptbytecode) == "function" then
+							tag = tag .. "[bytecode]"
+						end
+					end
+					table.insert(links, tag)
+					if #links >= 12 then break end
+				end
+			end
+		end
+		if #links >= 12 then break end
+	end
+
+	return #links > 0 and table.concat(links, " | ") or "Không thấy script/remote trực tiếp"
+end
+
+-- Đếm số connection gắn vào các signal tương tác
+local function countSignal(sig, label)
+	if typeof(getconnections) ~= "function" or not sig then return nil end
+	local ok, conns = pcall(getconnections, sig)
+	if ok and type(conns) == "table" and #conns > 0 then
+		return label .. ":" .. tostring(#conns)
+	end
+	return nil
+end
+
+local function getSignalInfo(inst)
+	local info = {}
+	if inst:IsA("GuiButton") then
+		table.insert(info, countSignal(inst.MouseButton1Click, "Click"))
+		table.insert(info, countSignal(inst.Activated, "Activated"))
+	elseif inst:IsA("ProximityPrompt") then
+		table.insert(info, countSignal(inst.Triggered, "Triggered"))
+		table.insert(info, countSignal(inst.PromptButtonHoldBegan, "HoldBegan"))
+		table.insert(info, countSignal(inst.PromptButtonHoldEnded, "HoldEnded"))
+	elseif inst:IsA("ClickDetector") then
+		table.insert(info, countSignal(inst.MouseClick, "MouseClick"))
+		table.insert(info, countSignal(inst.RightMouseClick, "RightClick"))
+	elseif inst:IsA("BasePart") then
+		table.insert(info, countSignal(inst.Touched, "Touched"))
+		table.insert(info, countSignal(inst.TouchEnded, "TouchEnded"))
+	end
+	return #info > 0 and table.concat(info, ", ") or "N/A"
+end
+
 local function detectActionLabel(obj)
+	if obj:IsA("ProximityPrompt") then
+		local act = cleanText(obj.ActionText)
+		local otxt = cleanText(obj.ObjectText)
+		local hold = string.format("hold:%.1fs", obj.HoldDuration or 0)
+		return string.format("PROMPT [%s] %s (%s)", act ~= "" and act or obj.Name, otxt, hold)
+	elseif obj:IsA("ClickDetector") then
+		return "CLICK (" .. (obj.Parent and obj.Parent.Name or obj.Name) .. ")"
+	elseif obj:IsA("TouchTransmitter") then
+		return "TOUCH (" .. (obj.Parent and obj.Parent.Name or obj.Name) .. ")"
+	end
+
 	local txt = (obj:IsA("TextButton") or obj:IsA("TextLabel") or obj:IsA("TextBox")) and cleanText(obj.Text) or ""
 	local nameLower = string.lower(obj.Name)
 
 	local okKw, kw = hasKeyword(obj.Name)
-	if okKw then
-		return "MINIGAME/CÂU (" .. kw .. ": " .. obj.Name .. ")"
-	end
-
-	if obj:IsA("ImageLabel") or obj:IsA("ImageButton") then
-		local imgStr = tostring(obj.Image)
-		local okImgKw, imgKw = hasKeyword(imgStr)
-		if okImgKw then
-			return "MINIGAME_IMG (" .. imgKw .. ": " .. obj.Name .. ")"
-		end
-		if isNearFishingBar(obj) then
-			return "MINIGAME_BAR_IMG (" .. obj.Name .. ")"
-		end
-	end
-
+	if okKw then return "CÂU/MINIGAME (" .. kw .. ": " .. obj.Name .. ")" end
 	if txt ~= "" then return txt end
-
-	if obj:IsA("Frame") and isNearFishingBar(obj) then
-		return "MINIGAME_BAR (" .. obj.Name .. ")"
-	end
-
 	if string.find(nameLower, "dash", 1, true) then return "Dash" end
 	if string.find(nameLower, "attack", 1, true) or string.find(nameLower, "m1", 1, true) or string.find(nameLower, "hit", 1, true) then
 		return "Đánh"
 	end
 	return obj.Name
-end
-
-local function getSignalInfo(btn)
-	local info = {}
-	if typeof(getconnections) == "function" then
-		local okClick, connsClick = pcall(getconnections, btn.MouseButton1Click)
-		if okClick and type(connsClick) == "table" then
-			table.insert(info, "Click:" .. tostring(#connsClick))
-		end
-		local okAct, connsAct = pcall(getconnections, btn.Activated)
-		if okAct and type(connsAct) == "table" then
-			table.insert(info, "Activated:" .. tostring(#connsAct))
-		end
-	end
-	return #info > 0 and table.concat(info, ", ") or "N/A"
 end
 
 -- Kéo thả mượt dành riêng cho Frame / Handle
@@ -251,7 +271,7 @@ local function clampFrameToViewport(frame)
 	frame.Position = UDim2.new(0, x, 0, y)
 end
 
--- ================== NÚT BẬT/TẮT (TÁCH RIÊNG + CÓ TAY KÉO) ==================
+-- ================== NÚT BẬT/TẮT ==================
 local toggleGui = makeScreenGui("ActionScannerToggleGUI", 9999)
 
 local toggleDock = Instance.new("Frame")
@@ -338,7 +358,7 @@ titleLabel.Font = Enum.Font.GothamBold
 titleLabel.TextSize = 13
 titleLabel.TextXAlignment = Enum.TextXAlignment.Left
 titleLabel.TextTruncate = Enum.TextTruncate.AtEnd
-titleLabel.Text = "Action Scanner Mobile v3 (Minigame + Body)"
+titleLabel.Text = "Action Scanner v4 (Interact + Links)"
 titleLabel.Parent = header
 
 local miniBtn = Instance.new("TextButton")
@@ -380,7 +400,7 @@ statusLabel.Font = Enum.Font.Gotham
 statusLabel.TextSize = 11
 statusLabel.TextXAlignment = Enum.TextXAlignment.Left
 statusLabel.TextTruncate = Enum.TextTruncate.AtEnd
-statusLabel.Text = "Sẵn sàng - chạm Quét để lấy Minigame + Body FX"
+statusLabel.Text = "Sẵn sàng - chạm Quét để bắt Prompt/Click/Touch + Links"
 statusLabel.Parent = bodyFrame
 
 local btnRow = Instance.new("Frame")
@@ -420,7 +440,7 @@ filterBox.Size = UDim2.new(1, -56, 1, 0)
 filterBox.BackgroundColor3 = Color3.fromRGB(12, 14, 19)
 filterBox.TextColor3 = Color3.fromRGB(235, 242, 255)
 filterBox.PlaceholderColor3 = Color3.fromRGB(120, 130, 150)
-filterBox.PlaceholderText = "Lọc: minigame, body_ui, body_fx, cá..."
+filterBox.PlaceholderText = "Lọc: interact, prompt, click, touch, remote..."
 filterBox.ClearTextOnFocus = false
 filterBox.Font = Enum.Font.Gotham
 filterBox.TextSize = 12
@@ -474,20 +494,16 @@ local function formatItemBlock(item)
 	local history = getHistoryFor(item.code)
 	local actionText = (#history > 0)
 		and table.concat(history, " -> ")
-		or ("Chưa chạm (dự đoán: " .. item.action .. ", sig: " .. item.signals .. ")")
+		or ("Chưa kích hoạt (sig: " .. item.signals .. ")")
 
 	local lines = {
 		string.format("%d [%s] %s", item.index, item.category or "GUI", item.action),
-		string.format("name:%s", item.name),
-		string.format("script:%s", item.scriptInfo),
+		string.format("name:%s (%s)", item.name, item.className),
+		string.format("links:%s", item.links),
 		string.format("mã:%s", item.code),
 		string.format("hành động:%s", actionText),
 		string.format("path:%s", item.path),
-		string.format("size/pos:%dx%d @ (%d,%d)", item.sizeX, item.sizeY, item.posX, item.posY),
 	}
-	if item.imageId and item.imageId ~= "" then
-		table.insert(lines, string.format("img:%s", item.imageId))
-	end
 	if item.dist ~= nil then
 		table.insert(lines, string.format("dist:%.1f studs", item.dist))
 	end
@@ -523,15 +539,12 @@ local function buildJsonPayload()
 			action = item.action,
 			name = item.name,
 			className = item.className,
-			script = item.scriptInfo,
+			links = item.links,
 			code = item.code,
 			signals = item.signals,
 			actionsRecorded = getHistoryFor(item.code),
 			path = item.path,
-			imageId = item.imageId,
 			dist = item.dist,
-			size = { x = item.sizeX, y = item.sizeY },
-			position = { x = item.posX, y = item.posY },
 		})
 	end
 	local ok, encoded = pcall(function()
@@ -560,8 +573,8 @@ local function renderList()
 		local lbl = Instance.new("TextLabel")
 		lbl.Size = UDim2.new(1, 0, 0, 0)
 		lbl.AutomaticSize = Enum.AutomaticSize.Y
-		lbl.BackgroundColor3 = (item.category == "MINIGAME") and Color3.fromRGB(22, 42, 36)
-			or (item.category == "BODY_UI" or item.category == "BODY_FX") and Color3.fromRGB(36, 28, 48)
+		lbl.BackgroundColor3 = (item.category == "INTERACT") and Color3.fromRGB(22, 46, 36)
+			or (item.category == "GUI_BTN") and Color3.fromRGB(28, 34, 52)
 			or Color3.fromRGB(24, 26, 36)
 		lbl.TextColor3 = Color3.fromRGB(228, 236, 250)
 		lbl.Font = Enum.Font.Code
@@ -591,33 +604,22 @@ local function recordAction(code, eventName)
 	end
 end
 
-local function hookInteractive(btn, code)
-	if hookedButtons[btn] then return end
-	hookedButtons[btn] = true
-	if btn:IsA("GuiButton") then
-		btn.Activated:Connect(function()
-			recordAction(code, "Activated")
-		end)
-		btn.MouseButton1Click:Connect(function()
-			recordAction(code, "Tap")
-		end)
+local function hookInteractive(inst, code)
+	if hookedButtons[inst] then return end
+	hookedButtons[inst] = true
+	if inst:IsA("GuiButton") then
+		inst.Activated:Connect(function() recordAction(code, "Activated") end)
+		inst.MouseButton1Click:Connect(function() recordAction(code, "Tap") end)
+	elseif inst:IsA("ProximityPrompt") then
+		inst.Triggered:Connect(function() recordAction(code, "Triggered") end)
+		inst.PromptButtonHoldBegan:Connect(function() recordAction(code, "HoldBegan") end)
+	elseif inst:IsA("ClickDetector") then
+		inst.MouseClick:Connect(function() recordAction(code, "MouseClick") end)
 	end
 end
 
--- ================== QUÉT MINIGAME (2D) + NỔI QUANH BODY (3D / ADORNED) ==================
-local function getWorldPos(inst)
-	if not inst then return nil end
-	if inst:IsA("BasePart") then return inst.Position end
-	if inst:IsA("Attachment") then return inst.WorldPosition end
-	if inst:IsA("Model") then
-		if inst.PrimaryPart then return inst.PrimaryPart.Position end
-		local ok, piv = pcall(function() return inst:GetPivot().Position end)
-		if ok then return piv end
-	end
-	return nil
-end
-
-local function scanScreen()
+-- ================== QUÉT TƯƠNG TÁC (PROMPT / CLICK / TOUCH / GUI) ==================
+local function scanAll()
 	clearTable(scannedItems)
 	local idx = 0
 	local seenCodes = {}
@@ -632,151 +634,67 @@ local function scanScreen()
 		return true
 	end
 
-	-- 1. Quét UI 2D trong PlayerGui (ưu tiên bắt Minigame / thanh kéo / ImageLabel)
+	local char = player.Character
+	local rootPart = char and char:FindFirstChild("HumanoidRootPart")
+
+	-- 1. ƯU TIÊN QUÉT TẤT CẢ THỨ DÍ / CHẠM ĐƯỢC TRONG WORKSPACE
+	for _, d in ipairs(workspace:GetDescendants()) do
+		if #scannedItems >= MAX_ITEMS then break end
+		local isPrompt = d:IsA("ProximityPrompt")
+		local isClick = d:IsA("ClickDetector")
+		local isTouch = d:IsA("TouchTransmitter")
+
+		if isPrompt or isClick or isTouch then
+			local targetObj = (isTouch and d.Parent) or d
+			local wPos = getWorldPos(d.Parent) or getWorldPos(d)
+			local dist = (rootPart and wPos) and (wPos - rootPart.Position).Magnitude or nil
+			local kwMatch = hasKeyword(d.Name) or (d.Parent and hasKeyword(d.Parent.Name))
+
+			if kwMatch or (dist == nil) or (dist <= INTERACT_RADIUS) then
+				local fullName = targetObj:GetFullName()
+				local code = makeCodeHash(fullName .. "|" .. d.ClassName)
+				pushItem({
+					category = "INTERACT",
+					action = detectActionLabel(d),
+					name = targetObj.Name,
+					className = d.ClassName,
+					path = fullName,
+					code = code,
+					links = findLinkedObjects(targetObj),
+					signals = getSignalInfo(targetObj),
+					dist = dist,
+				})
+				if isPrompt or isClick then
+					hookInteractive(d, code)
+				end
+			end
+		end
+	end
+
+	-- 2. Quét GuiButton tương tác trong PlayerGui / huiParent
 	local guiRoots = { playerGui }
 	if huiParent then table.insert(guiRoots, huiParent) end
-
 	for _, root in ipairs(guiRoots) do
 		for _, gui in ipairs(root:GetChildren()) do
 			if #scannedItems >= MAX_ITEMS then break end
 			if gui:IsA("ScreenGui") and not isOwnGui(gui) and gui.Enabled then
 				for _, d in ipairs(gui:GetDescendants()) do
 					if #scannedItems >= MAX_ITEMS then break end
-					if d:IsA("GuiObject") and not isOwnGui(d) and isGuiVisibleTree(d) then
-						local sz = d.AbsoluteSize
-						local isInteractive = d:IsA("GuiButton")
-						local hasText = (d:IsA("TextLabel") or d:IsA("TextBox")) and cleanText(d.Text) ~= ""
-						local isImage = d:IsA("ImageLabel") or d:IsA("ImageButton")
-						local isBar = d:IsA("Frame") and isNearFishingBar(d)
-						local actionLbl = detectActionLabel(d)
-						local isMinigame = string.find(actionLbl, "MINIGAME", 1, true) ~= nil
-
-						if isMinigame or isInteractive or hasText or isImage or isBar or (sz.X >= 40 and sz.Y >= 24) then
-							local fullName = d:GetFullName()
-							local code = makeCodeHash(fullName .. "|" .. d.ClassName)
-							local imgId = isImage and tostring(d.Image) or ""
-							if imgId == "" or imgId == "rbxasset://textures/ui/GuiImagePlaceholder.png" then
-								imgId = ""
-							end
-
-							pushItem({
-								category = isMinigame and "MINIGAME" or "GUI",
-								action = actionLbl,
-								name = d.Name,
-								className = d.ClassName,
-								path = fullName,
-								code = code,
-								imageId = imgId,
-								scriptInfo = findAttachedScripts(d),
-								signals = isInteractive and getSignalInfo(d) or "N/A",
-								sizeX = math.floor(sz.X),
-								sizeY = math.floor(sz.Y),
-								posX = math.floor(d.AbsolutePosition.X),
-								posY = math.floor(d.AbsolutePosition.Y),
-							})
-
-							if isInteractive then
-								hookInteractive(d, code)
-							end
-						end
+					if d:IsA("GuiButton") and not isOwnGui(d) and isGuiVisibleTree(d) then
+						local fullName = d:GetFullName()
+						local code = makeCodeHash(fullName .. "|" .. d.ClassName)
+						pushItem({
+							category = "GUI_BTN",
+							action = detectActionLabel(d),
+							name = d.Name,
+							className = d.ClassName,
+							path = fullName,
+							code = code,
+							links = findLinkedObjects(d),
+							signals = getSignalInfo(d),
+						})
+						hookInteractive(d, code)
 					end
-				end
-			end
-		end
-	end
-
-	-- 2. Quét BillboardGui / SurfaceGui gắn quanh body hoặc trong workspace
-	local char = player.Character
-	local rootPart = char and char:FindFirstChild("HumanoidRootPart")
-	local adornRoots = { playerGui, workspace }
-	if char then table.insert(adornRoots, char) end
-
-	for _, root in ipairs(adornRoots) do
-		for _, d in ipairs(root:GetDescendants()) do
-			if #scannedItems >= MAX_ITEMS then break end
-			if (d:IsA("BillboardGui") or d:IsA("SurfaceGui")) and not isOwnGui(d) then
-				local adornee = d.Adornee
-				local onChar = char and (d:IsDescendantOf(char) or (adornee and adornee:IsDescendantOf(char)))
-				local wPos = getWorldPos(adornee or d.Parent)
-				local nearBody = (rootPart and wPos) and ((wPos - rootPart.Position).Magnitude <= BODY_FX_RADIUS)
-				local kwMatch = hasKeyword(d.Name) or (adornee and hasKeyword(adornee.Name))
-
-				if (d.Enabled ~= false) and (onChar or nearBody or kwMatch) then
-					local fullName = d:GetFullName()
-					local code = makeCodeHash(fullName .. "|" .. d.ClassName)
-					local dist = (rootPart and wPos) and (wPos - rootPart.Position).Magnitude or nil
-					pushItem({
-						category = "BODY_UI",
-						action = (kwMatch and "MINIGAME_BODY_UI (" or "BODY_UI (") .. d.ClassName .. ")",
-						name = d.Name,
-						className = d.ClassName,
-						path = fullName,
-						code = code,
-						scriptInfo = findAttachedScripts(d),
-						signals = "Adornee:" .. (adornee and adornee.Name or "nil"),
-						dist = dist,
-						sizeX = math.floor(d.Size.X.Offset),
-						sizeY = math.floor(d.Size.Y.Offset),
-						posX = 0,
-						posY = 0,
-					})
-				end
-			end
-		end
-	end
-
-	-- 3. Quét hiệu ứng / vật thể nổi quanh nhân vật (Highlight, Beam, ParticleEmitter, SelectionBox, Attachment...)
-	if char then
-		for _, d in ipairs(char:GetDescendants()) do
-			if #scannedItems >= MAX_ITEMS then break end
-			if d:IsA("Highlight") or d:IsA("Beam") or d:IsA("SelectionBox") or d:IsA("ParticleEmitter") then
-				local fullName = d:GetFullName()
-				local code = makeCodeHash(fullName .. "|" .. d.ClassName)
-				local wPos = getWorldPos(d.Parent)
-				local dist = (rootPart and wPos) and (wPos - rootPart.Position).Magnitude or 0
-				pushItem({
-					category = "BODY_FX",
-					action = "BODY_FX (" .. d.ClassName .. ")",
-					name = d.Name,
-					className = d.ClassName,
-					path = fullName,
-					code = code,
-					scriptInfo = findAttachedScripts(d),
-					signals = "CharFX",
-					dist = dist,
-					sizeX = 0,
-					sizeY = 0,
-					posX = 0,
-					posY = 0,
-				})
-			end
-		end
-	end
-
-	if rootPart then
-		for _, d in ipairs(workspace:GetDescendants()) do
-			if #scannedItems >= MAX_ITEMS then break end
-			if d:IsA("Highlight") or d:IsA("Beam") or d:IsA("SelectionBox") then
-				local adornee = (d:IsA("Highlight") or d:IsA("SelectionBox")) and d.Adornee or d.Parent
-				local wPos = getWorldPos(adornee)
-				if wPos and (wPos - rootPart.Position).Magnitude <= BODY_FX_RADIUS then
-					local fullName = d:GetFullName()
-					local code = makeCodeHash(fullName .. "|" .. d.ClassName)
-					pushItem({
-						category = "BODY_FX",
-						action = "WORLD_FX (" .. d.ClassName .. ")",
-						name = d.Name,
-						className = d.ClassName,
-						path = fullName,
-						code = code,
-						scriptInfo = findAttachedScripts(d),
-						signals = "Adornee:" .. (adornee and adornee.Name or "nil"),
-						dist = (wPos - rootPart.Position).Magnitude,
-						sizeX = 0,
-						sizeY = 0,
-						posX = 0,
-						posY = 0,
-					})
 				end
 			end
 		end
@@ -785,7 +703,7 @@ local function scanScreen()
 	renderList()
 end
 
--- ================== SỰ KIỆN NÚT (BẮT ĐỦ CLICK + ACTIVATED) ==================
+-- ================== SỰ KIỆN NÚT ==================
 local function bindPress(button, callback)
 	local lastTime = 0
 	local function fire()
@@ -811,13 +729,8 @@ local function setMenuVisible(vis)
 	toggleBtn.BackgroundColor3 = vis and Color3.fromRGB(205, 72, 78) or Color3.fromRGB(35, 115, 235)
 end
 
-bindPress(toggleBtn, function()
-	setMenuVisible(not mainFrame.Visible)
-end)
-
-bindPress(closeBtn, function()
-	setMenuVisible(false)
-end)
+bindPress(toggleBtn, function() setMenuVisible(not mainFrame.Visible) end)
+bindPress(closeBtn, function() setMenuVisible(false) end)
 
 bindPress(miniBtn, function()
 	isMinimized = not isMinimized
@@ -831,7 +744,7 @@ bindPress(miniBtn, function()
 	end
 end)
 
-bindPress(scanBtn, scanScreen)
+bindPress(scanBtn, scanAll)
 bindPress(clearBtn, function()
 	clearTable(scannedItems)
 	clearTable(actionHistory)
