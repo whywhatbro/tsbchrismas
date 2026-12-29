@@ -9,6 +9,7 @@ local FISHING_KEYWORDS = {
 local Players = game:GetService("Players")
 local HttpService = game:GetService("HttpService")
 local UserInputService = game:GetService("UserInputService")
+local ProximityPromptService = game:GetService("ProximityPromptService")
 
 local player = Players.LocalPlayer
 local playerGui = player:WaitForChild("PlayerGui")
@@ -18,6 +19,11 @@ local actionHistory = {}
 local hookedButtons = {}
 local currentFilter = ""
 local isMinimized = false
+
+-- Biến cho mục Theo dõi Fish
+local isWatchingFish = false
+local fishWatchConns = {}
+local fishLogCount = 0
 
 -- ================== HÀM HỖ TRỢ ==================
 local function clearTable(tbl)
@@ -118,7 +124,6 @@ local function getWorldPos(inst)
 	return nil
 end
 
--- Moi hết script, remote, bindable liên quan quanh object (2 cấp cha)
 local function findLinkedObjects(obj)
 	local seen = {}
 	local links = {}
@@ -138,52 +143,15 @@ local function findLinkedObjects(obj)
 					or d:IsA("BindableEvent") or d:IsA("BindableFunction")
 				if isLink then
 					seen[d] = true
-					local tag = d.ClassName .. ":" .. d.Name
-					if d:IsA("LocalScript") or d:IsA("Script") or d:IsA("ModuleScript") then
-						if typeof(decompile) == "function" then
-							tag = tag .. "[decompile]"
-						elseif typeof(getscriptbytecode) == "function" then
-							tag = tag .. "[bytecode]"
-						end
-					end
-					table.insert(links, tag)
-					if #links >= 12 then break end
+					table.insert(links, d.ClassName .. ":" .. d.Name)
+					if #links >= 10 then break end
 				end
 			end
 		end
-		if #links >= 12 then break end
+		if #links >= 10 then break end
 	end
 
 	return #links > 0 and table.concat(links, " | ") or "Không thấy script/remote trực tiếp"
-end
-
--- Đếm số connection gắn vào các signal tương tác
-local function countSignal(sig, label)
-	if typeof(getconnections) ~= "function" or not sig then return nil end
-	local ok, conns = pcall(getconnections, sig)
-	if ok and type(conns) == "table" and #conns > 0 then
-		return label .. ":" .. tostring(#conns)
-	end
-	return nil
-end
-
-local function getSignalInfo(inst)
-	local info = {}
-	if inst:IsA("GuiButton") then
-		table.insert(info, countSignal(inst.MouseButton1Click, "Click"))
-		table.insert(info, countSignal(inst.Activated, "Activated"))
-	elseif inst:IsA("ProximityPrompt") then
-		table.insert(info, countSignal(inst.Triggered, "Triggered"))
-		table.insert(info, countSignal(inst.PromptButtonHoldBegan, "HoldBegan"))
-		table.insert(info, countSignal(inst.PromptButtonHoldEnded, "HoldEnded"))
-	elseif inst:IsA("ClickDetector") then
-		table.insert(info, countSignal(inst.MouseClick, "MouseClick"))
-		table.insert(info, countSignal(inst.RightMouseClick, "RightClick"))
-	elseif inst:IsA("BasePart") then
-		table.insert(info, countSignal(inst.Touched, "Touched"))
-		table.insert(info, countSignal(inst.TouchEnded, "TouchEnded"))
-	end
-	return #info > 0 and table.concat(info, ", ") or "N/A"
 end
 
 local function detectActionLabel(obj)
@@ -211,7 +179,6 @@ local function detectActionLabel(obj)
 	return obj.Name
 end
 
--- Kéo thả mượt dành riêng cho Frame / Handle
 local function attachDragHandle(handle, targetFrame)
 	local dragging = false
 	local activeInput = nil
@@ -234,9 +201,10 @@ local function attachDragHandle(handle, targetFrame)
 		local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
 		local maxX = math.max(0, vp.X - targetFrame.AbsoluteSize.X)
 		local maxY = math.max(0, vp.Y - targetFrame.AbsoluteSize.Y)
-		local newX = math.clamp(startPos.X.Offset + delta.X, 0, maxX)
-		local newY = math.clamp(startPos.Y.Offset + delta.Y, 0, maxY)
-		targetFrame.Position = UDim2.new(0, newX, 0, newY)
+		targetFrame.Position = UDim2.new(
+			0, math.clamp(startPos.X.Offset + delta.X, 0, maxX),
+			0, math.clamp(startPos.Y.Offset + delta.Y, 0, maxY)
+		)
 	end)
 
 	UserInputService.InputEnded:Connect(function(input)
@@ -265,10 +233,10 @@ local function clampFrameToViewport(frame)
 	local w = math.min(frame.Size.X.Offset, math.max(240, vp.X - 16))
 	local h = math.min(frame.Size.Y.Offset, math.max(40, vp.Y - 16))
 	frame.Size = UDim2.new(0, math.max(240, w), 0, math.max(40, h))
-
-	local x = math.clamp(frame.Position.X.Offset, 8, math.max(8, vp.X - frame.Size.X.Offset - 8))
-	local y = math.clamp(frame.Position.Y.Offset, 8, math.max(8, vp.Y - frame.Size.Y.Offset - 8))
-	frame.Position = UDim2.new(0, x, 0, y)
+	frame.Position = UDim2.new(
+		0, math.clamp(frame.Position.X.Offset, 8, math.max(8, vp.X - frame.Size.X.Offset - 8)),
+		0, math.clamp(frame.Position.Y.Offset, 8, math.max(8, vp.Y - frame.Size.Y.Offset - 8))
+	)
 end
 
 -- ================== NÚT BẬT/TẮT ==================
@@ -291,7 +259,6 @@ dockStroke.Thickness = 1.5
 local dragPill = Instance.new("TextLabel")
 dragPill.Name = "DragHandle"
 dragPill.Size = UDim2.new(0, 30, 1, 0)
-dragPill.Position = UDim2.new(0, 0, 0, 0)
 dragPill.BackgroundColor3 = Color3.fromRGB(36, 44, 62)
 dragPill.TextColor3 = Color3.fromRGB(190, 210, 245)
 dragPill.Font = Enum.Font.GothamBold
@@ -323,8 +290,8 @@ attachDragHandle(dragPill, toggleDock)
 local mainGui = makeScreenGui("ActionScannerMobileGUI", 9998)
 
 local vpNow = (workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize) or Vector2.new(1280, 720)
-local menuWidth = math.clamp(math.floor(vpNow.X * 0.66), 310, 500)
-local menuHeight = math.clamp(math.floor(vpNow.Y * 0.70), 250, 410)
+local menuWidth = math.clamp(math.floor(vpNow.X * 0.68), 320, 520)
+local menuHeight = math.clamp(math.floor(vpNow.Y * 0.72), 260, 420)
 
 local mainFrame = Instance.new("Frame")
 mainFrame.Name = "MainMenu"
@@ -358,7 +325,7 @@ titleLabel.Font = Enum.Font.GothamBold
 titleLabel.TextSize = 13
 titleLabel.TextXAlignment = Enum.TextXAlignment.Left
 titleLabel.TextTruncate = Enum.TextTruncate.AtEnd
-titleLabel.Text = "Action Scanner v4 (Interact + Links)"
+titleLabel.Text = "Action Scanner v5 (+ Theo dõi Fish)"
 titleLabel.Parent = header
 
 local miniBtn = Instance.new("TextButton")
@@ -400,7 +367,7 @@ statusLabel.Font = Enum.Font.Gotham
 statusLabel.TextSize = 11
 statusLabel.TextXAlignment = Enum.TextXAlignment.Left
 statusLabel.TextTruncate = Enum.TextTruncate.AtEnd
-statusLabel.Text = "Sẵn sàng - chạm Quét để bắt Prompt/Click/Touch + Links"
+statusLabel.Text = "Sẵn sàng - bấm 'Theo dõi Fish' rồi vào câu để bắt sự kiện"
 statusLabel.Parent = bodyFrame
 
 local btnRow = Instance.new("Frame")
@@ -416,18 +383,19 @@ local function makeButton(text, color, posScaleX, sizeScaleX)
 	b.BackgroundColor3 = color
 	b.TextColor3 = Color3.new(1, 1, 1)
 	b.Font = Enum.Font.GothamSemibold
-	b.TextSize = 11
+	b.TextSize = 10
 	b.Text = text
 	b.Parent = btnRow
 	Instance.new("UICorner", b).CornerRadius = UDim.new(0, 7)
 	return b
 end
 
-local scanBtn     = makeButton("Quét", Color3.fromRGB(40, 165, 90), 0.00, 0.17)
-local clearBtn    = makeButton("Xóa", Color3.fromRGB(180, 110, 40), 0.17, 0.14)
-local copyBtn     = makeButton("Copy thứ tự", Color3.fromRGB(60, 115, 220), 0.31, 0.26)
-local copyJsonBtn = makeButton("Copy JSON", Color3.fromRGB(45, 150, 165), 0.57, 0.25)
-local outBtn      = makeButton("Output", Color3.fromRGB(95, 80, 185), 0.82, 0.18)
+local scanBtn     = makeButton("Quét", Color3.fromRGB(40, 165, 90), 0.00, 0.13)
+local fishBtn     = makeButton("Theo dõi Fish", Color3.fromRGB(215, 120, 30), 0.13, 0.25)
+local clearBtn    = makeButton("Xóa", Color3.fromRGB(140, 90, 45), 0.38, 0.11)
+local copyBtn     = makeButton("Copy text", Color3.fromRGB(60, 115, 220), 0.49, 0.18)
+local copyJsonBtn = makeButton("Copy JSON", Color3.fromRGB(45, 150, 165), 0.67, 0.18)
+local outBtn      = makeButton("Output", Color3.fromRGB(95, 80, 185), 0.85, 0.15)
 
 local filterRow = Instance.new("Frame")
 filterRow.Size = UDim2.new(1, -16, 0, 32)
@@ -440,7 +408,7 @@ filterBox.Size = UDim2.new(1, -56, 1, 0)
 filterBox.BackgroundColor3 = Color3.fromRGB(12, 14, 19)
 filterBox.TextColor3 = Color3.fromRGB(235, 242, 255)
 filterBox.PlaceholderColor3 = Color3.fromRGB(120, 130, 150)
-filterBox.PlaceholderText = "Lọc: interact, prompt, click, touch, remote..."
+filterBox.PlaceholderText = "Lọc: fish_log, interact, prompt, spawn..."
 filterBox.ClearTextOnFocus = false
 filterBox.Font = Enum.Font.Gotham
 filterBox.TextSize = 12
@@ -494,12 +462,12 @@ local function formatItemBlock(item)
 	local history = getHistoryFor(item.code)
 	local actionText = (#history > 0)
 		and table.concat(history, " -> ")
-		or ("Chưa kích hoạt (sig: " .. item.signals .. ")")
+		or ("Chưa kích hoạt (note: " .. (item.signals or "N/A") .. ")")
 
 	local lines = {
 		string.format("%d [%s] %s", item.index, item.category or "GUI", item.action),
 		string.format("name:%s (%s)", item.name, item.className),
-		string.format("links:%s", item.links),
+		string.format("links:%s", item.links or "N/A"),
 		string.format("mã:%s", item.code),
 		string.format("hành động:%s", actionText),
 		string.format("path:%s", item.path),
@@ -573,7 +541,8 @@ local function renderList()
 		local lbl = Instance.new("TextLabel")
 		lbl.Size = UDim2.new(1, 0, 0, 0)
 		lbl.AutomaticSize = Enum.AutomaticSize.Y
-		lbl.BackgroundColor3 = (item.category == "INTERACT") and Color3.fromRGB(22, 46, 36)
+		lbl.BackgroundColor3 = (item.category == "FISH_LOG") and Color3.fromRGB(58, 38, 18)
+			or (item.category == "INTERACT") and Color3.fromRGB(22, 46, 36)
 			or (item.category == "GUI_BTN") and Color3.fromRGB(28, 34, 52)
 			or Color3.fromRGB(24, 26, 36)
 		lbl.TextColor3 = Color3.fromRGB(228, 236, 250)
@@ -592,7 +561,106 @@ local function renderList()
 		lp.PaddingRight = UDim.new(0, 7)
 	end
 
-	statusLabel.Text = string.format("Quét: %d mục (hiện %d)", #scannedItems, #items)
+	statusLabel.Text = string.format("Tổng: %d mục (hiện %d) | Fish Log: %d", #scannedItems, #items, fishLogCount)
+end
+
+local function addFishLog(eventLabel, inst)
+	if not isWatchingFish then return end
+	if isOwnGui(inst) then return end
+	if #scannedItems >= MAX_ITEMS then
+		table.remove(scannedItems, #scannedItems)
+	end
+
+	fishLogCount += 1
+	local fullName = inst and inst:GetFullName() or "N/A"
+	local t = string.format("%.2fs", os.clock() % 1000)
+	local item = {
+		index = 0,
+		category = "FISH_LOG",
+		action = eventLabel .. " @ " .. t,
+		name = inst and inst.Name or "?",
+		className = inst and inst.ClassName or "?",
+		path = fullName,
+		code = makeCodeHash("FISH|" .. fullName .. "|" .. tostring(fishLogCount)),
+		links = inst and findLinkedObjects(inst) or "N/A",
+		signals = "LiveWatch",
+	}
+	table.insert(scannedItems, 1, item)
+	for i, it in ipairs(scannedItems) do
+		it.index = i
+	end
+	if mainFrame.Visible and not isMinimized then
+		renderList()
+	end
+end
+
+local function stopFishWatch()
+	isWatchingFish = false
+	for _, conn in ipairs(fishWatchConns) do
+		pcall(function() conn:Disconnect() end)
+	end
+	clearTable(fishWatchConns)
+	fishBtn.Text = "Theo dõi Fish"
+	fishBtn.BackgroundColor3 = Color3.fromRGB(215, 120, 30)
+	statusLabel.Text = "Đã tắt theo dõi Fish"
+end
+
+local function startFishWatch()
+	stopFishWatch()
+	isWatchingFish = true
+	fishBtn.Text = "Đang theo dõi..."
+	fishBtn.BackgroundColor3 = Color3.fromRGB(210, 60, 60)
+
+	-- 1. Nghe mọi sự kiện ProximityPrompt liên quan đến câu cá
+	table.insert(fishWatchConns, ProximityPromptService.PromptButtonHoldBegan:Connect(function(prompt)
+		if hasKeyword(prompt.Name) or hasKeyword(prompt.ActionText) or hasKeyword(prompt.ObjectText) then
+			addFishLog("HOLD_BEGAN", prompt)
+		end
+	end))
+
+	table.insert(fishWatchConns, ProximityPromptService.PromptButtonHoldEnded:Connect(function(prompt)
+		if hasKeyword(prompt.Name) or hasKeyword(prompt.ActionText) or hasKeyword(prompt.ObjectText) then
+			addFishLog("HOLD_ENDED", prompt)
+		end
+	end))
+
+	table.insert(fishWatchConns, ProximityPromptService.PromptTriggered:Connect(function(prompt)
+		if hasKeyword(prompt.Name) or hasKeyword(prompt.ActionText) or hasKeyword(prompt.ObjectText) then
+			addFishLog("TRIGGERED", prompt)
+		end
+	end))
+
+	-- 2. Bắt mọi GUI vừa spawn/bật trong lúc câu
+	table.insert(fishWatchConns, playerGui.DescendantAdded:Connect(function(d)
+		if isOwnGui(d) then return end
+		if d:IsA("ScreenGui") or d:IsA("Frame") or d:IsA("BillboardGui") or d:IsA("SurfaceGui") or d:IsA("ImageLabel") then
+			addFishLog("GUI_SPAWN", d)
+		end
+	end))
+
+	-- 3. Bắt hiệu ứng/đồ vật vừa spawn quanh nhân vật
+	local char = player.Character
+	if char then
+		table.insert(fishWatchConns, char.DescendantAdded:Connect(function(d)
+			if d:IsA("Highlight") or d:IsA("Beam") or d:IsA("ParticleEmitter") or d:IsA("Tool") or d:IsA("BillboardGui") or d:IsA("Model") then
+				addFishLog("CHAR_SPAWN", d)
+			end
+		end))
+	end
+
+	-- 4. Bắt thay đổi quanh vùng câu Workspace.Map.Christmas.ICE
+	local okIce, iceFolder = pcall(function()
+		return workspace:FindFirstChild("Map")
+			and workspace.Map:FindFirstChild("Christmas")
+			and workspace.Map.Christmas:FindFirstChild("ICE")
+	end)
+	if okIce and iceFolder then
+		table.insert(fishWatchConns, iceFolder.DescendantAdded:Connect(function(d)
+			addFishLog("ICE_SPAWN", d)
+		end))
+	end
+
+	statusLabel.Text = "Đang theo dõi Fish! Hãy dí/câu thử để bắt sự kiện"
 end
 
 local function recordAction(code, eventName)
@@ -618,7 +686,7 @@ local function hookInteractive(inst, code)
 	end
 end
 
--- ================== QUÉT TƯƠNG TÁC (PROMPT / CLICK / TOUCH / GUI) ==================
+-- ================== QUÉT TƯƠNG TÁC ==================
 local function scanAll()
 	clearTable(scannedItems)
 	local idx = 0
@@ -637,7 +705,6 @@ local function scanAll()
 	local char = player.Character
 	local rootPart = char and char:FindFirstChild("HumanoidRootPart")
 
-	-- 1. ƯU TIÊN QUÉT TẤT CẢ THỨ DÍ / CHẠM ĐƯỢC TRONG WORKSPACE
 	for _, d in ipairs(workspace:GetDescendants()) do
 		if #scannedItems >= MAX_ITEMS then break end
 		local isPrompt = d:IsA("ProximityPrompt")
@@ -661,7 +728,7 @@ local function scanAll()
 					path = fullName,
 					code = code,
 					links = findLinkedObjects(targetObj),
-					signals = getSignalInfo(targetObj),
+					signals = "StandardEvent",
 					dist = dist,
 				})
 				if isPrompt or isClick then
@@ -671,7 +738,6 @@ local function scanAll()
 		end
 	end
 
-	-- 2. Quét GuiButton tương tác trong PlayerGui / huiParent
 	local guiRoots = { playerGui }
 	if huiParent then table.insert(guiRoots, huiParent) end
 	for _, root in ipairs(guiRoots) do
@@ -691,7 +757,7 @@ local function scanAll()
 							path = fullName,
 							code = code,
 							links = findLinkedObjects(d),
-							signals = getSignalInfo(d),
+							signals = "StandardEvent",
 						})
 						hookInteractive(d, code)
 					end
@@ -722,9 +788,7 @@ end
 local function setMenuVisible(vis)
 	mainGui.Enabled = true
 	mainFrame.Visible = vis
-	if vis then
-		clampFrameToViewport(mainFrame)
-	end
+	if vis then clampFrameToViewport(mainFrame) end
 	toggleBtn.Text = vis and "Đóng Menu" or "Mở Menu"
 	toggleBtn.BackgroundColor3 = vis and Color3.fromRGB(205, 72, 78) or Color3.fromRGB(35, 115, 235)
 end
@@ -745,9 +809,18 @@ bindPress(miniBtn, function()
 end)
 
 bindPress(scanBtn, scanAll)
+bindPress(fishBtn, function()
+	if isWatchingFish then
+		stopFishWatch()
+	else
+		startFishWatch()
+	end
+end)
+
 bindPress(clearBtn, function()
 	clearTable(scannedItems)
 	clearTable(actionHistory)
+	fishLogCount = 0
 	renderList()
 end)
 
