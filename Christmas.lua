@@ -11,10 +11,9 @@ local UserInputService = game:GetService("UserInputService")
 
 local player = Players.LocalPlayer
 local playerGui = player:WaitForChild("PlayerGui")
-local camera = workspace.CurrentCamera
 
 local scannedItems = {}
-local actionHistory = {} -- keyed by item.code (ổn định qua các lần quét)
+local actionHistory = {} -- keyed by item.code
 local hookedButtons = {}
 local currentFilter = ""
 local isMinimized = false
@@ -34,22 +33,39 @@ local function makeCodeHash(str)
 	return string.format("UI-%08X", h)
 end
 
-local function getGuiParent()
+local function safeGetHui()
 	if typeof(gethui) == "function" then
 		local ok, hui = pcall(gethui)
 		if ok and hui then return hui end
 	end
-	return playerGui
+	return nil
 end
 
-local guiParent = getGuiParent()
+local huiParent = safeGetHui()
+local guiParent = huiParent or playerGui
+
+local function cleanupOldGuis()
+	for _, root in ipairs({ playerGui, huiParent }) do
+		if root then
+			for _, name in ipairs({ "ActionScannerMobileGUI", "ActionScannerToggleGUI" }) do
+				local old = root:FindFirstChild(name)
+				if old then old:Destroy() end
+			end
+		end
+	end
+end
+
+cleanupOldGuis()
 
 local function isOwnGui(inst)
-	local g1 = playerGui:FindFirstChild("ActionScannerMobileGUI")
-	local g2 = guiParent and guiParent:FindFirstChild("ActionScannerMobileGUI")
-	for _, gui in ipairs({ g1, g2 }) do
-		if gui and (inst == gui or inst:IsDescendantOf(gui)) then
-			return true
+	for _, root in ipairs({ playerGui, huiParent }) do
+		if root then
+			for _, name in ipairs({ "ActionScannerMobileGUI", "ActionScannerToggleGUI" }) do
+				local g = root:FindFirstChild(name)
+				if g and (inst == g or inst:IsDescendantOf(g)) then
+					return true
+				end
+			end
 		end
 	end
 	return false
@@ -126,18 +142,16 @@ local function getSignalInfo(btn)
 	return #info > 0 and table.concat(info, ", ") or "N/A"
 end
 
--- Kéo thả mượt, phân biệt Tap vs Drag để không nuốt cú chạm nút
-local function makeDraggable(dragHandle, targetFrame)
+-- Kéo thả mượt dành riêng cho Frame / Handle (KHÔNG gắn trực tiếp lên nút bấm)
+local function attachDragHandle(handle, targetFrame)
 	local dragging = false
-	local movedFar = false
 	local activeInput = nil
 	local dragStart = Vector2.zero
 	local startPos = UDim2.new()
 
-	dragHandle.InputBegan:Connect(function(input)
+	handle.InputBegan:Connect(function(input)
 		if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
 			dragging = true
-			movedFar = false
 			activeInput = input
 			dragStart = Vector2.new(input.Position.X, input.Position.Y)
 			startPos = targetFrame.Position
@@ -146,152 +160,148 @@ local function makeDraggable(dragHandle, targetFrame)
 
 	UserInputService.InputChanged:Connect(function(input)
 		if not dragging or input ~= activeInput then return end
-		local cur = Vector2.new(input.Position.X, input.Position.Y)
-		local delta = cur - dragStart
-		if delta.Magnitude > 6 then
-			movedFar = true
-		end
-		if movedFar then
-			local cam = workspace.CurrentCamera
-			local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
-			local maxX = math.max(0, vp.X - targetFrame.AbsoluteSize.X)
-			local maxY = math.max(0, vp.Y - targetFrame.AbsoluteSize.Y)
-			local newX = math.clamp(startPos.X.Offset + delta.X, 0, maxX)
-			local newY = math.clamp(startPos.Y.Offset + delta.Y, 0, maxY)
-			targetFrame.Position = UDim2.new(0, newX, 0, newY)
-		end
+		local delta = Vector2.new(input.Position.X, input.Position.Y) - dragStart
+		local cam = workspace.CurrentCamera
+		local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+		local maxX = math.max(0, vp.X - targetFrame.AbsoluteSize.X)
+		local maxY = math.max(0, vp.Y - targetFrame.AbsoluteSize.Y)
+		local newX = math.clamp(startPos.X.Offset + delta.X, 0, maxX)
+		local newY = math.clamp(startPos.Y.Offset + delta.Y, 0, maxY)
+		targetFrame.Position = UDim2.new(0, newX, 0, newY)
 	end)
 
 	UserInputService.InputEnded:Connect(function(input)
 		if input == activeInput then
 			dragging = false
 			activeInput = nil
-			task.delay(0.05, function()
-				movedFar = false
-			end)
 		end
 	end)
-
-	return function()
-		return movedFar
-	end
 end
 
-local function bindTap(btn, callback)
-	local lastFire = 0
-	local function fire()
-		local now = os.clock()
-		if now - lastFire < 0.15 then return end
-		lastFire = now
-		callback()
-	end
-	btn.Activated:Connect(fire)
-	btn.MouseButton1Click:Connect(fire)
+local function makeScreenGui(name, displayOrder)
+	local sg = Instance.new("ScreenGui")
+	sg.Name = name
+	sg.ResetOnSpawn = false
+	sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	sg.DisplayOrder = displayOrder
+	sg.IgnoreGuiInset = true
+	sg.Parent = guiParent
+	return sg
 end
 
--- Xóa GUI cũ nếu chạy lại script
-local oldGui = guiParent:FindFirstChild("ActionScannerMobileGUI")
-if oldGui then oldGui:Destroy() end
+-- ================== NÚT BẬT/TẮT MỚI (TÁCH RIÊNG + CÓ TAY KÉO) ==================
+local toggleGui = makeScreenGui("ActionScannerToggleGUI", 2147483647)
 
--- ================== GIAO DIỆN MOBILE ==================
-local screenGui = Instance.new("ScreenGui")
-screenGui.Name = "ActionScannerMobileGUI"
-screenGui.ResetOnSpawn = false
-screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-screenGui.DisplayOrder = 2147483647
-screenGui.IgnoreGuiInset = true
-screenGui.Parent = guiParent
+local toggleDock = Instance.new("Frame")
+toggleDock.Name = "ToggleDock"
+toggleDock.Size = UDim2.new(0, 146, 0, 44)
+toggleDock.Position = UDim2.new(0, 14, 0, 56)
+toggleDock.BackgroundColor3 = Color3.fromRGB(22, 26, 36)
+toggleDock.BorderSizePixel = 0
+toggleDock.Active = true
+toggleDock.Parent = toggleGui
+Instance.new("UICorner", toggleDock).CornerRadius = UDim.new(0, 10)
+local dockStroke = Instance.new("UIStroke", toggleDock)
+dockStroke.Color = Color3.fromRGB(80, 145, 255)
+dockStroke.Thickness = 1.5
 
-local vpNow = (workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize) or Vector2.new(1280, 720)
-local menuWidth = math.clamp(math.floor(vpNow.X * 0.62), 300, 480)
-local menuHeight = math.clamp(math.floor(vpNow.Y * 0.68), 240, 390)
+local dragPill = Instance.new("TextLabel")
+dragPill.Name = "DragHandle"
+dragPill.Size = UDim2.new(0, 30, 1, 0)
+dragPill.Position = UDim2.new(0, 0, 0, 0)
+dragPill.BackgroundColor3 = Color3.fromRGB(36, 44, 62)
+dragPill.TextColor3 = Color3.fromRGB(190, 210, 245)
+dragPill.Font = Enum.Font.GothamBold
+dragPill.TextSize = 14
+dragPill.Text = "⋮⋮"
+dragPill.Active = true
+dragPill.Parent = toggleDock
+Instance.new("UICorner", dragPill).CornerRadius = UDim.new(0, 10)
 
--- Nút mở/đóng nổi cho điện thoại
 local toggleBtn = Instance.new("TextButton")
-toggleBtn.Name = "MobileToggle"
-toggleBtn.Size = UDim2.new(0, 108, 0, 40)
-toggleBtn.Position = UDim2.new(0, 12, 0, 48)
-toggleBtn.BackgroundColor3 = Color3.fromRGB(35, 110, 225)
+toggleBtn.Name = "ToggleMenuButton"
+toggleBtn.Size = UDim2.new(1, -34, 1, -6)
+toggleBtn.Position = UDim2.new(0, 32, 0, 3)
+toggleBtn.BackgroundColor3 = Color3.fromRGB(35, 115, 235)
 toggleBtn.TextColor3 = Color3.new(1, 1, 1)
 toggleBtn.Font = Enum.Font.GothamBold
 toggleBtn.TextSize = 13
 toggleBtn.Text = "Mở Menu"
+toggleBtn.AutoButtonColor = true
 toggleBtn.Active = true
-toggleBtn.ZIndex = 10
-toggleBtn.Parent = screenGui
-Instance.new("UICorner", toggleBtn).CornerRadius = UDim2.new(0, 8)
-local tStroke = Instance.new("UIStroke", toggleBtn)
-tStroke.Color = Color3.fromRGB(140, 190, 255)
-tStroke.Thickness = 1
+toggleBtn.Parent = toggleDock
+Instance.new("UICorner", toggleBtn).CornerRadius = UDim.new(0, 8)
 
--- Khung menu chính
+attachDragHandle(dragPill, toggleDock)
+
+-- ================== MENU MỚI ==================
+local mainGui = makeScreenGui("ActionScannerMobileGUI", 2147483646)
+
+local vpNow = (workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize) or Vector2.new(1280, 720)
+local menuWidth = math.clamp(math.floor(vpNow.X * 0.66), 310, 500)
+local menuHeight = math.clamp(math.floor(vpNow.Y * 0.70), 250, 410)
+
 local mainFrame = Instance.new("Frame")
 mainFrame.Name = "MainMenu"
 mainFrame.Size = UDim2.new(0, menuWidth, 0, menuHeight)
-mainFrame.Position = UDim2.new(0, 12, 0, 96)
-mainFrame.BackgroundColor3 = Color3.fromRGB(20, 21, 28)
+mainFrame.Position = UDim2.new(0, 14, 0, 108)
+mainFrame.BackgroundColor3 = Color3.fromRGB(18, 20, 27)
 mainFrame.BorderSizePixel = 0
 mainFrame.Visible = false
 mainFrame.Active = true
-mainFrame.ZIndex = 20
-mainFrame.Parent = screenGui
-Instance.new("UICorner", mainFrame).CornerRadius = UDim2.new(0, 12)
+mainFrame.Parent = mainGui
+Instance.new("UICorner", mainFrame).CornerRadius = UDim.new(0, 12)
 local mStroke = Instance.new("UIStroke", mainFrame)
-mStroke.Color = Color3.fromRGB(65, 72, 95)
-mStroke.Thickness = 1
+mStroke.Color = Color3.fromRGB(70, 82, 112)
+mStroke.Thickness = 1.2
 
--- Thanh tiêu đề
 local header = Instance.new("Frame")
-header.Size = UDim2.new(1, 0, 0, 38)
-header.BackgroundColor3 = Color3.fromRGB(29, 31, 42)
+header.Size = UDim2.new(1, 0, 0, 40)
+header.BackgroundColor3 = Color3.fromRGB(28, 32, 44)
 header.BorderSizePixel = 0
 header.Active = true
 header.Parent = mainFrame
-Instance.new("UICorner", header).CornerRadius = UDim2.new(0, 12)
+Instance.new("UICorner", header).CornerRadius = UDim.new(0, 12)
 
 local titleLabel = Instance.new("TextLabel")
-titleLabel.Size = UDim2.new(1, -96, 1, 0)
-titleLabel.Position = UDim2.new(0, 10, 0, 0)
+titleLabel.Size = UDim2.new(1, -104, 1, 0)
+titleLabel.Position = UDim2.new(0, 12, 0, 0)
 titleLabel.BackgroundTransparency = 1
 titleLabel.TextColor3 = Color3.fromRGB(240, 246, 255)
 titleLabel.Font = Enum.Font.GothamBold
 titleLabel.TextSize = 13
 titleLabel.TextXAlignment = Enum.TextXAlignment.Left
 titleLabel.TextTruncate = Enum.TextTruncate.AtEnd
-titleLabel.Text = "Quét Màn Hình (Mobile)"
+titleLabel.Text = "Action Scanner Mobile v2"
 titleLabel.Parent = header
 
 local miniBtn = Instance.new("TextButton")
-miniBtn.Size = UDim2.new(0, 34, 0, 26)
-miniBtn.Position = UDim2.new(1, -80, 0.5, -13)
-miniBtn.BackgroundColor3 = Color3.fromRGB(65, 70, 88)
+miniBtn.Size = UDim2.new(0, 36, 0, 28)
+miniBtn.Position = UDim2.new(1, -86, 0.5, -14)
+miniBtn.BackgroundColor3 = Color3.fromRGB(68, 76, 98)
 miniBtn.TextColor3 = Color3.new(1, 1, 1)
 miniBtn.Font = Enum.Font.GothamBold
-miniBtn.TextSize = 14
+miniBtn.TextSize = 15
 miniBtn.Text = "-"
-miniBtn.ZIndex = 25
 miniBtn.Parent = header
-Instance.new("UICorner", miniBtn).CornerRadius = UDim2.new(0, 6)
+Instance.new("UICorner", miniBtn).CornerRadius = UDim.new(0, 7)
 
 local closeBtn = Instance.new("TextButton")
-closeBtn.Size = UDim2.new(0, 34, 0, 26)
-closeBtn.Position = UDim2.new(1, -40, 0.5, -13)
-closeBtn.BackgroundColor3 = Color3.fromRGB(190, 60, 65)
+closeBtn.Size = UDim2.new(0, 36, 0, 28)
+closeBtn.Position = UDim2.new(1, -44, 0.5, -14)
+closeBtn.BackgroundColor3 = Color3.fromRGB(200, 62, 68)
 closeBtn.TextColor3 = Color3.new(1, 1, 1)
 closeBtn.Font = Enum.Font.GothamBold
 closeBtn.TextSize = 13
 closeBtn.Text = "X"
-closeBtn.ZIndex = 25
 closeBtn.Parent = header
-Instance.new("UICorner", closeBtn).CornerRadius = UDim2.new(0, 6)
+Instance.new("UICorner", closeBtn).CornerRadius = UDim.new(0, 7)
 
-makeDraggable(header, mainFrame)
-local toggleWasDragged = makeDraggable(toggleBtn, toggleBtn)
+attachDragHandle(header, mainFrame)
 
--- Vùng nội dung
 local bodyFrame = Instance.new("Frame")
-bodyFrame.Size = UDim2.new(1, 0, 1, -38)
-bodyFrame.Position = UDim2.new(0, 0, 0, 38)
+bodyFrame.Size = UDim2.new(1, 0, 1, -40)
+bodyFrame.Position = UDim2.new(0, 0, 0, 40)
 bodyFrame.BackgroundTransparency = 1
 bodyFrame.Parent = mainFrame
 
@@ -299,17 +309,16 @@ local statusLabel = Instance.new("TextLabel")
 statusLabel.Size = UDim2.new(1, -16, 0, 20)
 statusLabel.Position = UDim2.new(0, 8, 0, 4)
 statusLabel.BackgroundTransparency = 1
-statusLabel.TextColor3 = Color3.fromRGB(165, 178, 200)
+statusLabel.TextColor3 = Color3.fromRGB(165, 182, 210)
 statusLabel.Font = Enum.Font.Gotham
 statusLabel.TextSize = 11
 statusLabel.TextXAlignment = Enum.TextXAlignment.Left
 statusLabel.TextTruncate = Enum.TextTruncate.AtEnd
-statusLabel.Text = "Chạm Quét để lấy danh sách trên màn hình"
+statusLabel.Text = "Sẵn sàng - chạm Quét để lấy danh sách"
 statusLabel.Parent = bodyFrame
 
--- Hàng nút cảm ứng
 local btnRow = Instance.new("Frame")
-btnRow.Size = UDim2.new(1, -16, 0, 34)
+btnRow.Size = UDim2.new(1, -16, 0, 36)
 btnRow.Position = UDim2.new(0, 8, 0, 26)
 btnRow.BackgroundTransparency = 1
 btnRow.Parent = bodyFrame
@@ -324,7 +333,7 @@ local function makeButton(text, color, posScaleX, sizeScaleX)
 	b.TextSize = 11
 	b.Text = text
 	b.Parent = btnRow
-	Instance.new("UICorner", b).CornerRadius = UDim2.new(0, 7)
+	Instance.new("UICorner", b).CornerRadius = UDim.new(0, 7)
 	return b
 end
 
@@ -334,16 +343,15 @@ local copyBtn     = makeButton("Copy thứ tự", Color3.fromRGB(60, 115, 220), 
 local copyJsonBtn = makeButton("Copy JSON", Color3.fromRGB(45, 150, 165), 0.57, 0.25)
 local outBtn      = makeButton("Output", Color3.fromRGB(95, 80, 185), 0.82, 0.18)
 
--- Ô lọc + nút xóa lọc nhanh
 local filterRow = Instance.new("Frame")
 filterRow.Size = UDim2.new(1, -16, 0, 32)
-filterRow.Position = UDim2.new(0, 8, 0, 66)
+filterRow.Position = UDim2.new(0, 8, 0, 68)
 filterRow.BackgroundTransparency = 1
 filterRow.Parent = bodyFrame
 
 local filterBox = Instance.new("TextBox")
-filterBox.Size = UDim2.new(1, -54, 1, 0)
-filterBox.BackgroundColor3 = Color3.fromRGB(13, 14, 19)
+filterBox.Size = UDim2.new(1, -56, 1, 0)
+filterBox.BackgroundColor3 = Color3.fromRGB(12, 14, 19)
 filterBox.TextColor3 = Color3.fromRGB(235, 242, 255)
 filterBox.PlaceholderColor3 = Color3.fromRGB(120, 130, 150)
 filterBox.PlaceholderText = "Lọc: đánh, dash, câu cá..."
@@ -353,32 +361,31 @@ filterBox.TextSize = 12
 filterBox.TextXAlignment = Enum.TextXAlignment.Left
 filterBox.Text = ""
 filterBox.Parent = filterRow
-Instance.new("UICorner", filterBox).CornerRadius = UDim2.new(0, 7)
-Instance.new("UIPadding", filterBox).PaddingLeft = UDim2.new(0, 8)
+Instance.new("UICorner", filterBox).CornerRadius = UDim.new(0, 7)
+Instance.new("UIPadding", filterBox).PaddingLeft = UDim.new(0, 8)
 
 local clearFilterBtn = Instance.new("TextButton")
-clearFilterBtn.Size = UDim2.new(0, 48, 1, 0)
-clearFilterBtn.Position = UDim2.new(1, -48, 0, 0)
+clearFilterBtn.Size = UDim2.new(0, 50, 1, 0)
+clearFilterBtn.Position = UDim2.new(1, -50, 0, 0)
 clearFilterBtn.BackgroundColor3 = Color3.fromRGB(68, 72, 88)
 clearFilterBtn.TextColor3 = Color3.new(1, 1, 1)
 clearFilterBtn.Font = Enum.Font.GothamBold
 clearFilterBtn.TextSize = 11
 clearFilterBtn.Text = "Bỏ lọc"
 clearFilterBtn.Parent = filterRow
-Instance.new("UICorner", clearFilterBtn).CornerRadius = UDim2.new(0, 7)
+Instance.new("UICorner", clearFilterBtn).CornerRadius = UDim.new(0, 7)
 
--- Danh sách cuộn
 local scroll = Instance.new("ScrollingFrame")
-scroll.Size = UDim2.new(1, -16, 1, -110)
-scroll.Position = UDim2.new(0, 8, 0, 104)
-scroll.BackgroundColor3 = Color3.fromRGB(13, 14, 19)
+scroll.Size = UDim2.new(1, -16, 1, -114)
+scroll.Position = UDim2.new(0, 8, 0, 106)
+scroll.BackgroundColor3 = Color3.fromRGB(12, 14, 19)
 scroll.BorderSizePixel = 0
 scroll.ScrollBarThickness = 6
 scroll.ScrollingDirection = Enum.ScrollingDirection.Y
 scroll.CanvasSize = UDim2.new(0, 0, 0, 0)
 scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
 scroll.Parent = bodyFrame
-Instance.new("UICorner", scroll).CornerRadius = UDim2.new(0, 7)
+Instance.new("UICorner", scroll).CornerRadius = UDim.new(0, 7)
 
 local listLayout = Instance.new("UIListLayout")
 listLayout.SortOrder = Enum.SortOrder.LayoutOrder
@@ -386,10 +393,10 @@ listLayout.Padding = UDim2.new(0, 5)
 listLayout.Parent = scroll
 
 local pad = Instance.new("UIPadding", scroll)
-pad.PaddingTop = UDim2.new(0, 6)
-pad.PaddingLeft = UDim2.new(0, 6)
-pad.PaddingRight = UDim2.new(0, 6)
-pad.PaddingBottom = UDim2.new(0, 8)
+pad.PaddingTop = UDim.new(0, 6)
+pad.PaddingLeft = UDim.new(0, 6)
+pad.PaddingRight = UDim.new(0, 6)
+pad.PaddingBottom = UDim.new(0, 8)
 
 -- ================== ĐỊNH DẠNG & XUẤT ==================
 local function getHistoryFor(code)
@@ -569,45 +576,54 @@ end
 local function setMenuVisible(vis)
 	mainFrame.Visible = vis
 	toggleBtn.Text = vis and "Đóng Menu" or "Mở Menu"
+	toggleBtn.BackgroundColor3 = vis and Color3.fromRGB(205, 72, 78) or Color3.fromRGB(35, 115, 235)
 end
 
-bindTap(toggleBtn, function()
-	if toggleWasDragged() then return end
+local lastToggle = 0
+local function onTogglePressed()
+	local now = os.clock()
+	if now - lastToggle < 0.16 then return end
+	lastToggle = now
 	setMenuVisible(not mainFrame.Visible)
-end)
+end
 
-bindTap(closeBtn, function()
+toggleBtn.Activated:Connect(onTogglePressed)
+toggleBtn.MouseButton1Click:Connect(onTogglePressed)
+
+closeBtn.Activated:Connect(function()
+	setMenuVisible(false)
+end)
+closeBtn.MouseButton1Click:Connect(function()
 	setMenuVisible(false)
 end)
 
-bindTap(miniBtn, function()
+miniBtn.Activated:Connect(function()
 	isMinimized = not isMinimized
 	bodyFrame.Visible = not isMinimized
 	miniBtn.Text = isMinimized and "+" or "-"
 	mainFrame.Size = isMinimized
-		and UDim2.new(0, menuWidth, 0, 38)
+		and UDim2.new(0, menuWidth, 0, 40)
 		or UDim2.new(0, menuWidth, 0, menuHeight)
 end)
 
-bindTap(scanBtn, scanScreen)
-
-bindTap(clearBtn, function()
+scanBtn.Activated:Connect(scanScreen)
+clearBtn.Activated:Connect(function()
 	table.clear(scannedItems)
 	table.clear(actionHistory)
 	renderList()
 end)
 
-bindTap(copyBtn, function()
+copyBtn.Activated:Connect(function()
 	local payload, count = buildTextPayload()
 	sendToClipboardOrOutput("text thứ tự", payload, count)
 end)
 
-bindTap(copyJsonBtn, function()
+copyJsonBtn.Activated:Connect(function()
 	local payload, count = buildJsonPayload()
 	sendToClipboardOrOutput("JSON", payload, count)
 end)
 
-bindTap(outBtn, function()
+outBtn.Activated:Connect(function()
 	local textPayload, count = buildTextPayload()
 	local jsonPayload = buildJsonPayload()
 	print(string.format("=== MOBILE SCANNER TEXT (%d) ===\n%s", count, textPayload))
@@ -620,7 +636,7 @@ filterBox:GetPropertyChangedSignal("Text"):Connect(function()
 	renderList()
 end)
 
-bindTap(clearFilterBtn, function()
+clearFilterBtn.Activated:Connect(function()
 	filterBox.Text = ""
 	currentFilter = ""
 	renderList()
