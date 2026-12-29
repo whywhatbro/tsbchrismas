@@ -13,7 +13,7 @@ local player = Players.LocalPlayer
 local playerGui = player:WaitForChild("PlayerGui")
 
 local scannedItems = {}
-local actionHistory = {} -- keyed by item.code
+local actionHistory = {}
 local hookedButtons = {}
 local currentFilter = ""
 local isMinimized = false
@@ -52,7 +52,6 @@ local function safeGetHui()
 end
 
 local huiParent = safeGetHui()
-local guiParent = huiParent or playerGui
 
 local function cleanupOldGuis()
 	for _, root in ipairs({ playerGui, huiParent }) do
@@ -152,7 +151,7 @@ local function getSignalInfo(btn)
 	return #info > 0 and table.concat(info, ", ") or "N/A"
 end
 
--- Kéo thả mượt dành riêng cho Frame / Handle (KHÔNG gắn trực tiếp lên nút bấm)
+-- Kéo thả mượt dành riêng cho Frame / Handle
 local function attachDragHandle(handle, targetFrame)
 	local dragging = false
 	local activeInput = nil
@@ -188,6 +187,7 @@ local function attachDragHandle(handle, targetFrame)
 	end)
 end
 
+-- Ưu tiên PlayerGui để tránh executor chặn input trên gethui()
 local function makeScreenGui(name, displayOrder)
 	local sg = Instance.new("ScreenGui")
 	sg.Name = name
@@ -196,13 +196,7 @@ local function makeScreenGui(name, displayOrder)
 	sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 	sg.DisplayOrder = math.clamp(displayOrder, 1, 10000)
 	sg.IgnoreGuiInset = true
-
-	local ok = pcall(function()
-		sg.Parent = guiParent
-	end)
-	if not ok or not sg.Parent then
-		sg.Parent = playerGui
-	end
+	sg.Parent = playerGui
 	return sg
 end
 
@@ -218,7 +212,7 @@ local function clampFrameToViewport(frame)
 	frame.Position = UDim2.new(0, x, 0, y)
 end
 
--- ================== NÚT BẬT/TẮT MỚI (TÁCH RIÊNG + CÓ TAY KÉO) ==================
+-- ================== NÚT BẬT/TẮT (TÁCH RIÊNG + CÓ TAY KÉO) ==================
 local toggleGui = makeScreenGui("ActionScannerToggleGUI", 9999)
 
 local toggleDock = Instance.new("Frame")
@@ -266,7 +260,7 @@ Instance.new("UICorner", toggleBtn).CornerRadius = UDim.new(0, 8)
 
 attachDragHandle(dragPill, toggleDock)
 
--- ================== MENU MỚI ==================
+-- ================== MENU CHÍNH ==================
 local mainGui = makeScreenGui("ActionScannerMobileGUI", 9998)
 
 local vpNow = (workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize) or Vector2.new(1280, 720)
@@ -422,7 +416,7 @@ Instance.new("UICorner", scroll).CornerRadius = UDim.new(0, 7)
 
 local listLayout = Instance.new("UIListLayout")
 listLayout.SortOrder = Enum.SortOrder.LayoutOrder
-listLayout.Padding = UDim2.new(0, 5)
+listLayout.Padding = UDim.new(0, 5)
 listLayout.Parent = scroll
 
 local pad = Instance.new("UIPadding", scroll)
@@ -605,7 +599,22 @@ local function scanScreen()
 	renderList()
 end
 
--- ================== SỰ KIỆN NÚT ==================
+-- ================== SỰ KIỆN NÚT (BẮT ĐỦ CLICK + ACTIVATED) ==================
+local function bindPress(button, callback)
+	local lastTime = 0
+	local function fire()
+		local now = os.clock()
+		if now - lastTime < 0.16 then return end
+		lastTime = now
+		local ok, err = pcall(callback)
+		if not ok then
+			warn("[ActionScanner] Lỗi nút:", err)
+		end
+	end
+	button.MouseButton1Click:Connect(fire)
+	button.Activated:Connect(fire)
+end
+
 local function setMenuVisible(vis)
 	mainGui.Enabled = true
 	mainFrame.Visible = vis
@@ -616,21 +625,15 @@ local function setMenuVisible(vis)
 	toggleBtn.BackgroundColor3 = vis and Color3.fromRGB(205, 72, 78) or Color3.fromRGB(35, 115, 235)
 end
 
-local lastToggle = 0
-local function onTogglePressed()
-	local now = os.clock()
-	if now - lastToggle < 0.16 then return end
-	lastToggle = now
+bindPress(toggleBtn, function()
 	setMenuVisible(not mainFrame.Visible)
-end
+end)
 
-toggleBtn.Activated:Connect(onTogglePressed)
-
-closeBtn.Activated:Connect(function()
+bindPress(closeBtn, function()
 	setMenuVisible(false)
 end)
 
-miniBtn.Activated:Connect(function()
+bindPress(miniBtn, function()
 	isMinimized = not isMinimized
 	bodyFrame.Visible = not isMinimized
 	miniBtn.Text = isMinimized and "+" or "-"
@@ -642,24 +645,24 @@ miniBtn.Activated:Connect(function()
 	end
 end)
 
-scanBtn.Activated:Connect(scanScreen)
-clearBtn.Activated:Connect(function()
+bindPress(scanBtn, scanScreen)
+bindPress(clearBtn, function()
 	clearTable(scannedItems)
 	clearTable(actionHistory)
 	renderList()
 end)
 
-copyBtn.Activated:Connect(function()
+bindPress(copyBtn, function()
 	local payload, count = buildTextPayload()
 	sendToClipboardOrOutput("text thứ tự", payload, count)
 end)
 
-copyJsonBtn.Activated:Connect(function()
+bindPress(copyJsonBtn, function()
 	local payload, count = buildJsonPayload()
 	sendToClipboardOrOutput("JSON", payload, count)
 end)
 
-outBtn.Activated:Connect(function()
+bindPress(outBtn, function()
 	local textPayload, count = buildTextPayload()
 	local jsonPayload = buildJsonPayload()
 	print(string.format("=== MOBILE SCANNER TEXT (%d) ===\n%s", count, textPayload))
@@ -672,7 +675,7 @@ filterBox:GetPropertyChangedSignal("Text"):Connect(function()
 	renderList()
 end)
 
-clearFilterBtn.Activated:Connect(function()
+bindPress(clearFilterBtn, function()
 	filterBox.Text = ""
 	currentFilter = ""
 	renderList()
