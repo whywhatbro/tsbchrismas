@@ -14,7 +14,7 @@ local playerGui = player:WaitForChild("PlayerGui")
 local camera = workspace.CurrentCamera
 
 local scannedItems = {}
-local actionHistory = {}
+local actionHistory = {} -- keyed by item.code (ổn định qua các lần quét)
 local hookedButtons = {}
 local currentFilter = ""
 local isMinimized = false
@@ -34,9 +34,25 @@ local function makeCodeHash(str)
 	return string.format("UI-%08X", h)
 end
 
+local function getGuiParent()
+	if typeof(gethui) == "function" then
+		local ok, hui = pcall(gethui)
+		if ok and hui then return hui end
+	end
+	return playerGui
+end
+
+local guiParent = getGuiParent()
+
 local function isOwnGui(inst)
-	local gui = playerGui:FindFirstChild("ActionScannerMobileGUI")
-	return inst == gui or (gui and inst:IsDescendantOf(gui))
+	local g1 = playerGui:FindFirstChild("ActionScannerMobileGUI")
+	local g2 = guiParent and guiParent:FindFirstChild("ActionScannerMobileGUI")
+	for _, gui in ipairs({ g1, g2 }) do
+		if gui and (inst == gui or inst:IsDescendantOf(gui)) then
+			return true
+		end
+	end
+	return false
 end
 
 local function isGuiVisibleTree(guiObj)
@@ -62,23 +78,18 @@ local function findAttachedScripts(obj)
 	for _, root in ipairs(searchRoots) do
 		for _, d in ipairs(root:GetDescendants()) do
 			if d:IsA("LocalScript") or d:IsA("Script") or d:IsA("ModuleScript") then
-				local srcInfo = ""
+				local srcInfo = " [không đọc được source]"
 				if typeof(decompile) == "function" then
 					srcInfo = " [decompile]"
 				elseif typeof(getscriptbytecode) == "function" then
 					srcInfo = " [bytecode]"
-				else
-					srcInfo = " [không đọc được source]"
 				end
 				table.insert(names, d.ClassName .. ":" .. d.Name .. srcInfo)
 			end
 		end
 	end
 
-	if #names == 0 then
-		return "Không có script con trực tiếp"
-	end
-	return table.concat(names, " | ")
+	return #names > 0 and table.concat(names, " | ") or "Không có script con trực tiếp"
 end
 
 local function detectActionLabel(obj)
@@ -104,49 +115,45 @@ local function getSignalInfo(btn)
 	local info = {}
 	if typeof(getconnections) == "function" then
 		local okClick, connsClick = pcall(getconnections, btn.MouseButton1Click)
-		if okClick and connsClick then
+		if okClick and type(connsClick) == "table" then
 			table.insert(info, "Click:" .. tostring(#connsClick))
 		end
 		local okAct, connsAct = pcall(getconnections, btn.Activated)
-		if okAct and connsAct then
+		if okAct and type(connsAct) == "table" then
 			table.insert(info, "Activated:" .. tostring(#connsAct))
 		end
 	end
 	return #info > 0 and table.concat(info, ", ") or "N/A"
 end
 
--- Kéo thả mượt cho cả Touch (điện thoại) và Mouse
+-- Kéo thả mượt, phân biệt Tap vs Drag để không nuốt cú chạm nút
 local function makeDraggable(dragHandle, targetFrame)
 	local dragging = false
-	local dragInput = nil
+	local movedFar = false
+	local activeInput = nil
 	local dragStart = Vector2.zero
 	local startPos = UDim2.new()
 
 	dragHandle.InputBegan:Connect(function(input)
 		if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
 			dragging = true
-			dragInput = input
+			movedFar = false
+			activeInput = input
 			dragStart = Vector2.new(input.Position.X, input.Position.Y)
 			startPos = targetFrame.Position
-
-			input.Changed:Connect(function()
-				if input.UserInputState == Enum.UserInputState.End then
-					dragging = false
-				end
-			end)
-		end
-	end)
-
-	dragHandle.InputChanged:Connect(function(input)
-		if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseMovement then
-			dragInput = input
 		end
 	end)
 
 	UserInputService.InputChanged:Connect(function(input)
-		if dragging and input == dragInput then
-			local delta = Vector2.new(input.Position.X, input.Position.Y) - dragStart
-			local vp = camera and camera.ViewportSize or Vector2.new(1280, 720)
+		if not dragging or input ~= activeInput then return end
+		local cur = Vector2.new(input.Position.X, input.Position.Y)
+		local delta = cur - dragStart
+		if delta.Magnitude > 6 then
+			movedFar = true
+		end
+		if movedFar then
+			local cam = workspace.CurrentCamera
+			local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
 			local maxX = math.max(0, vp.X - targetFrame.AbsoluteSize.X)
 			local maxY = math.max(0, vp.Y - targetFrame.AbsoluteSize.Y)
 			local newX = math.clamp(startPos.X.Offset + delta.X, 0, maxX)
@@ -154,32 +161,63 @@ local function makeDraggable(dragHandle, targetFrame)
 			targetFrame.Position = UDim2.new(0, newX, 0, newY)
 		end
 	end)
+
+	UserInputService.InputEnded:Connect(function(input)
+		if input == activeInput then
+			dragging = false
+			activeInput = nil
+			task.delay(0.05, function()
+				movedFar = false
+			end)
+		end
+	end)
+
+	return function()
+		return movedFar
+	end
 end
+
+local function bindTap(btn, callback)
+	local lastFire = 0
+	local function fire()
+		local now = os.clock()
+		if now - lastFire < 0.15 then return end
+		lastFire = now
+		callback()
+	end
+	btn.Activated:Connect(fire)
+	btn.MouseButton1Click:Connect(fire)
+end
+
+-- Xóa GUI cũ nếu chạy lại script
+local oldGui = guiParent:FindFirstChild("ActionScannerMobileGUI")
+if oldGui then oldGui:Destroy() end
 
 -- ================== GIAO DIỆN MOBILE ==================
 local screenGui = Instance.new("ScreenGui")
 screenGui.Name = "ActionScannerMobileGUI"
 screenGui.ResetOnSpawn = false
 screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-screenGui.DisplayOrder = 999
+screenGui.DisplayOrder = 2147483647
 screenGui.IgnoreGuiInset = true
-screenGui.Parent = playerGui
+screenGui.Parent = guiParent
 
-local vpNow = camera and camera.ViewportSize or Vector2.new(1280, 720)
+local vpNow = (workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize) or Vector2.new(1280, 720)
 local menuWidth = math.clamp(math.floor(vpNow.X * 0.62), 300, 480)
 local menuHeight = math.clamp(math.floor(vpNow.Y * 0.68), 240, 390)
 
 -- Nút mở/đóng nổi cho điện thoại
 local toggleBtn = Instance.new("TextButton")
 toggleBtn.Name = "MobileToggle"
-toggleBtn.Size = UDim2.new(0, 104, 0, 38)
-toggleBtn.Position = UDim2.new(0, 12, 0, 44)
+toggleBtn.Size = UDim2.new(0, 108, 0, 40)
+toggleBtn.Position = UDim2.new(0, 12, 0, 48)
 toggleBtn.BackgroundColor3 = Color3.fromRGB(35, 110, 225)
 toggleBtn.TextColor3 = Color3.new(1, 1, 1)
 toggleBtn.Font = Enum.Font.GothamBold
 toggleBtn.TextSize = 13
 toggleBtn.Text = "Mở Menu"
 toggleBtn.Active = true
+toggleBtn.ZIndex = 10
 toggleBtn.Parent = screenGui
 Instance.new("UICorner", toggleBtn).CornerRadius = UDim2.new(0, 8)
 local tStroke = Instance.new("UIStroke", toggleBtn)
@@ -190,22 +228,24 @@ tStroke.Thickness = 1
 local mainFrame = Instance.new("Frame")
 mainFrame.Name = "MainMenu"
 mainFrame.Size = UDim2.new(0, menuWidth, 0, menuHeight)
-mainFrame.Position = UDim2.new(0, 12, 0, 88)
+mainFrame.Position = UDim2.new(0, 12, 0, 96)
 mainFrame.BackgroundColor3 = Color3.fromRGB(20, 21, 28)
 mainFrame.BorderSizePixel = 0
 mainFrame.Visible = false
 mainFrame.Active = true
+mainFrame.ZIndex = 20
 mainFrame.Parent = screenGui
 Instance.new("UICorner", mainFrame).CornerRadius = UDim2.new(0, 12)
 local mStroke = Instance.new("UIStroke", mainFrame)
 mStroke.Color = Color3.fromRGB(65, 72, 95)
 mStroke.Thickness = 1
 
--- Thanh tiêu đề (kéo thả + thu gọn)
+-- Thanh tiêu đề
 local header = Instance.new("Frame")
 header.Size = UDim2.new(1, 0, 0, 38)
 header.BackgroundColor3 = Color3.fromRGB(29, 31, 42)
 header.BorderSizePixel = 0
+header.Active = true
 header.Parent = mainFrame
 Instance.new("UICorner", header).CornerRadius = UDim2.new(0, 12)
 
@@ -229,6 +269,7 @@ miniBtn.TextColor3 = Color3.new(1, 1, 1)
 miniBtn.Font = Enum.Font.GothamBold
 miniBtn.TextSize = 14
 miniBtn.Text = "-"
+miniBtn.ZIndex = 25
 miniBtn.Parent = header
 Instance.new("UICorner", miniBtn).CornerRadius = UDim2.new(0, 6)
 
@@ -240,11 +281,12 @@ closeBtn.TextColor3 = Color3.new(1, 1, 1)
 closeBtn.Font = Enum.Font.GothamBold
 closeBtn.TextSize = 13
 closeBtn.Text = "X"
+closeBtn.ZIndex = 25
 closeBtn.Parent = header
 Instance.new("UICorner", closeBtn).CornerRadius = UDim2.new(0, 6)
 
 makeDraggable(header, mainFrame)
-makeDraggable(toggleBtn, toggleBtn)
+local toggleWasDragged = makeDraggable(toggleBtn, toggleBtn)
 
 -- Vùng nội dung
 local bodyFrame = Instance.new("Frame")
@@ -265,7 +307,7 @@ statusLabel.TextTruncate = Enum.TextTruncate.AtEnd
 statusLabel.Text = "Chạm Quét để lấy danh sách trên màn hình"
 statusLabel.Parent = bodyFrame
 
--- Hàng nút cảm ứng (cao 34px dễ bấm)
+-- Hàng nút cảm ứng
 local btnRow = Instance.new("Frame")
 btnRow.Size = UDim2.new(1, -16, 0, 34)
 btnRow.Position = UDim2.new(0, 8, 0, 26)
@@ -312,7 +354,7 @@ filterBox.TextXAlignment = Enum.TextXAlignment.Left
 filterBox.Text = ""
 filterBox.Parent = filterRow
 Instance.new("UICorner", filterBox).CornerRadius = UDim2.new(0, 7)
-Instance.new("UIPadding", filterBox).PaddingLeft = UDim.new(0, 8)
+Instance.new("UIPadding", filterBox).PaddingLeft = UDim2.new(0, 8)
 
 local clearFilterBtn = Instance.new("TextButton")
 clearFilterBtn.Size = UDim2.new(0, 48, 1, 0)
@@ -344,19 +386,19 @@ listLayout.Padding = UDim2.new(0, 5)
 listLayout.Parent = scroll
 
 local pad = Instance.new("UIPadding", scroll)
-pad.PaddingTop = UDim.new(0, 6)
-pad.PaddingLeft = UDim.new(0, 6)
-pad.PaddingRight = UDim.new(0, 6)
-pad.PaddingBottom = UDim.new(0, 8)
+pad.PaddingTop = UDim2.new(0, 6)
+pad.PaddingLeft = UDim2.new(0, 6)
+pad.PaddingRight = UDim2.new(0, 6)
+pad.PaddingBottom = UDim2.new(0, 8)
 
 -- ================== ĐỊNH DẠNG & XUẤT ==================
-local function getHistoryFor(index)
-	local history = actionHistory[index]
+local function getHistoryFor(code)
+	local history = actionHistory[code]
 	return (history and #history > 0) and history or {}
 end
 
 local function formatItemBlock(item)
-	local history = getHistoryFor(item.index)
+	local history = getHistoryFor(item.code)
 	local actionText = (#history > 0)
 		and table.concat(history, " -> ")
 		or ("Chưa chạm (dự đoán: " .. item.action .. ", sig: " .. item.signals .. ")")
@@ -403,7 +445,7 @@ local function buildJsonPayload()
 			script = item.scriptInfo,
 			code = item.code,
 			signals = item.signals,
-			actionsRecorded = getHistoryFor(item.index),
+			actionsRecorded = getHistoryFor(item.code),
 			path = item.path,
 			size = { x = item.sizeX, y = item.sizeY },
 			position = { x = item.posX, y = item.posY },
@@ -455,24 +497,24 @@ local function renderList()
 	statusLabel.Text = string.format("Quét: %d mục (hiện %d)", #scannedItems, #items)
 end
 
-local function recordAction(index, eventName)
-	actionHistory[index] = actionHistory[index] or {}
+local function recordAction(code, eventName)
+	actionHistory[code] = actionHistory[code] or {}
 	local t = string.format("%.1fs", os.clock() % 1000)
-	table.insert(actionHistory[index], eventName .. "@" .. t)
+	table.insert(actionHistory[code], eventName .. "@" .. t)
 	if mainFrame.Visible and not isMinimized then
 		renderList()
 	end
 end
 
-local function hookInteractive(btn, index)
+local function hookInteractive(btn, code)
 	if hookedButtons[btn] then return end
 	hookedButtons[btn] = true
 	if btn:IsA("GuiButton") then
 		btn.Activated:Connect(function()
-			recordAction(index, "Activated")
+			recordAction(code, "Activated")
 		end)
 		btn.MouseButton1Click:Connect(function()
-			recordAction(index, "Tap")
+			recordAction(code, "Tap")
 		end)
 	end
 end
@@ -494,13 +536,14 @@ local function scanScreen()
 					if isInteractive or hasText or (sz.X >= 40 and sz.Y >= 24) then
 						idx += 1
 						local fullName = d:GetFullName()
+						local code = makeCodeHash(fullName .. "|" .. d.ClassName)
 						local item = {
 							index = idx,
 							action = detectActionLabel(d),
 							name = d.Name,
 							className = d.ClassName,
 							path = fullName,
-							code = makeCodeHash(fullName .. "|" .. d.ClassName),
+							code = code,
 							scriptInfo = findAttachedScripts(d),
 							signals = isInteractive and getSignalInfo(d) or "N/A",
 							sizeX = math.floor(sz.X),
@@ -511,7 +554,7 @@ local function scanScreen()
 						table.insert(scannedItems, item)
 
 						if isInteractive then
-							hookInteractive(d, idx)
+							hookInteractive(d, code)
 						end
 					end
 				end
@@ -528,15 +571,16 @@ local function setMenuVisible(vis)
 	toggleBtn.Text = vis and "Đóng Menu" or "Mở Menu"
 end
 
-toggleBtn.MouseButton1Click:Connect(function()
+bindTap(toggleBtn, function()
+	if toggleWasDragged() then return end
 	setMenuVisible(not mainFrame.Visible)
 end)
 
-closeBtn.MouseButton1Click:Connect(function()
+bindTap(closeBtn, function()
 	setMenuVisible(false)
 end)
 
-miniBtn.MouseButton1Click:Connect(function()
+bindTap(miniBtn, function()
 	isMinimized = not isMinimized
 	bodyFrame.Visible = not isMinimized
 	miniBtn.Text = isMinimized and "+" or "-"
@@ -545,25 +589,25 @@ miniBtn.MouseButton1Click:Connect(function()
 		or UDim2.new(0, menuWidth, 0, menuHeight)
 end)
 
-scanBtn.MouseButton1Click:Connect(scanScreen)
+bindTap(scanBtn, scanScreen)
 
-clearBtn.MouseButton1Click:Connect(function()
+bindTap(clearBtn, function()
 	table.clear(scannedItems)
 	table.clear(actionHistory)
 	renderList()
 end)
 
-copyBtn.MouseButton1Click:Connect(function()
+bindTap(copyBtn, function()
 	local payload, count = buildTextPayload()
 	sendToClipboardOrOutput("text thứ tự", payload, count)
 end)
 
-copyJsonBtn.MouseButton1Click:Connect(function()
+bindTap(copyJsonBtn, function()
 	local payload, count = buildJsonPayload()
 	sendToClipboardOrOutput("JSON", payload, count)
 end)
 
-outBtn.MouseButton1Click:Connect(function()
+bindTap(outBtn, function()
 	local textPayload, count = buildTextPayload()
 	local jsonPayload = buildJsonPayload()
 	print(string.format("=== MOBILE SCANNER TEXT (%d) ===\n%s", count, textPayload))
@@ -576,7 +620,7 @@ filterBox:GetPropertyChangedSignal("Text"):Connect(function()
 	renderList()
 end)
 
-clearFilterBtn.MouseButton1Click:Connect(function()
+bindTap(clearFilterBtn, function()
 	filterBox.Text = ""
 	currentFilter = ""
 	renderList()
