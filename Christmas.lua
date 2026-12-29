@@ -19,6 +19,16 @@ local currentFilter = ""
 local isMinimized = false
 
 -- ================== HÀM HỖ TRỢ ==================
+local function clearTable(tbl)
+	if type(table.clear) == "function" then
+		table.clear(tbl)
+	else
+		for k in pairs(tbl) do
+			tbl[k] = nil
+		end
+	end
+end
+
 local function cleanText(txt)
 	if type(txt) ~= "string" then return "" end
 	return string.gsub(txt, "%s+", " "):match("^%s*(.-)%s*$") or ""
@@ -49,7 +59,7 @@ local function cleanupOldGuis()
 		if root then
 			for _, name in ipairs({ "ActionScannerMobileGUI", "ActionScannerToggleGUI" }) do
 				local old = root:FindFirstChild(name)
-				if old then old:Destroy() end
+				if old then pcall(function() old:Destroy() end) end
 			end
 		end
 	end
@@ -181,16 +191,35 @@ end
 local function makeScreenGui(name, displayOrder)
 	local sg = Instance.new("ScreenGui")
 	sg.Name = name
+	sg.Enabled = true
 	sg.ResetOnSpawn = false
 	sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-	sg.DisplayOrder = displayOrder
+	sg.DisplayOrder = math.clamp(displayOrder, 1, 10000)
 	sg.IgnoreGuiInset = true
-	sg.Parent = guiParent
+
+	local ok = pcall(function()
+		sg.Parent = guiParent
+	end)
+	if not ok or not sg.Parent then
+		sg.Parent = playerGui
+	end
 	return sg
 end
 
+local function clampFrameToViewport(frame)
+	local cam = workspace.CurrentCamera
+	local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+	local w = math.min(frame.Size.X.Offset, math.max(240, vp.X - 16))
+	local h = math.min(frame.Size.Y.Offset, math.max(40, vp.Y - 16))
+	frame.Size = UDim2.new(0, math.max(240, w), 0, math.max(40, h))
+
+	local x = math.clamp(frame.Position.X.Offset, 8, math.max(8, vp.X - frame.Size.X.Offset - 8))
+	local y = math.clamp(frame.Position.Y.Offset, 8, math.max(8, vp.Y - frame.Size.Y.Offset - 8))
+	frame.Position = UDim2.new(0, x, 0, y)
+end
+
 -- ================== NÚT BẬT/TẮT MỚI (TÁCH RIÊNG + CÓ TAY KÉO) ==================
-local toggleGui = makeScreenGui("ActionScannerToggleGUI", 2147483647)
+local toggleGui = makeScreenGui("ActionScannerToggleGUI", 9999)
 
 local toggleDock = Instance.new("Frame")
 toggleDock.Name = "ToggleDock"
@@ -199,6 +228,7 @@ toggleDock.Position = UDim2.new(0, 14, 0, 56)
 toggleDock.BackgroundColor3 = Color3.fromRGB(22, 26, 36)
 toggleDock.BorderSizePixel = 0
 toggleDock.Active = true
+toggleDock.ZIndex = 4
 toggleDock.Parent = toggleGui
 Instance.new("UICorner", toggleDock).CornerRadius = UDim.new(0, 10)
 local dockStroke = Instance.new("UIStroke", toggleDock)
@@ -215,6 +245,7 @@ dragPill.Font = Enum.Font.GothamBold
 dragPill.TextSize = 14
 dragPill.Text = "⋮⋮"
 dragPill.Active = true
+dragPill.ZIndex = 6
 dragPill.Parent = toggleDock
 Instance.new("UICorner", dragPill).CornerRadius = UDim.new(0, 10)
 
@@ -229,13 +260,14 @@ toggleBtn.TextSize = 13
 toggleBtn.Text = "Mở Menu"
 toggleBtn.AutoButtonColor = true
 toggleBtn.Active = true
+toggleBtn.ZIndex = 5
 toggleBtn.Parent = toggleDock
 Instance.new("UICorner", toggleBtn).CornerRadius = UDim.new(0, 8)
 
 attachDragHandle(dragPill, toggleDock)
 
 -- ================== MENU MỚI ==================
-local mainGui = makeScreenGui("ActionScannerMobileGUI", 2147483646)
+local mainGui = makeScreenGui("ActionScannerMobileGUI", 9998)
 
 local vpNow = (workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize) or Vector2.new(1280, 720)
 local menuWidth = math.clamp(math.floor(vpNow.X * 0.66), 310, 500)
@@ -249,6 +281,7 @@ mainFrame.BackgroundColor3 = Color3.fromRGB(18, 20, 27)
 mainFrame.BorderSizePixel = 0
 mainFrame.Visible = false
 mainFrame.Active = true
+mainFrame.ZIndex = 4
 mainFrame.Parent = mainGui
 Instance.new("UICorner", mainFrame).CornerRadius = UDim.new(0, 12)
 local mStroke = Instance.new("UIStroke", mainFrame)
@@ -528,7 +561,7 @@ end
 
 -- ================== QUÉT MÀN HÌNH ==================
 local function scanScreen()
-	table.clear(scannedItems)
+	clearTable(scannedItems)
 	local idx = 0
 
 	for _, gui in ipairs(playerGui:GetChildren()) do
@@ -574,7 +607,11 @@ end
 
 -- ================== SỰ KIỆN NÚT ==================
 local function setMenuVisible(vis)
+	mainGui.Enabled = true
 	mainFrame.Visible = vis
+	if vis then
+		clampFrameToViewport(mainFrame)
+	end
 	toggleBtn.Text = vis and "Đóng Menu" or "Mở Menu"
 	toggleBtn.BackgroundColor3 = vis and Color3.fromRGB(205, 72, 78) or Color3.fromRGB(35, 115, 235)
 end
@@ -588,12 +625,8 @@ local function onTogglePressed()
 end
 
 toggleBtn.Activated:Connect(onTogglePressed)
-toggleBtn.MouseButton1Click:Connect(onTogglePressed)
 
 closeBtn.Activated:Connect(function()
-	setMenuVisible(false)
-end)
-closeBtn.MouseButton1Click:Connect(function()
 	setMenuVisible(false)
 end)
 
@@ -604,12 +637,15 @@ miniBtn.Activated:Connect(function()
 	mainFrame.Size = isMinimized
 		and UDim2.new(0, menuWidth, 0, 40)
 		or UDim2.new(0, menuWidth, 0, menuHeight)
+	if not isMinimized and mainFrame.Visible then
+		clampFrameToViewport(mainFrame)
+	end
 end)
 
 scanBtn.Activated:Connect(scanScreen)
 clearBtn.Activated:Connect(function()
-	table.clear(scannedItems)
-	table.clear(actionHistory)
+	clearTable(scannedItems)
+	clearTable(actionHistory)
 	renderList()
 end)
 
